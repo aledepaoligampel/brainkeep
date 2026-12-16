@@ -2,7 +2,7 @@
 
 Shared, user-controlled memory for AI agents. Brainkeep is a small MCP server
 (Rust + SQLite) that your assistants (Claude Code, claude.ai, Codex, Antigravity or
-any MCP client) use to save and recall decisions, discoveries, progress and links
+any MCP client) use to save and recall decisions, discoveries, preferences and links
 across sessions, tools and people.
 
 <picture>
@@ -48,7 +48,7 @@ exists. Data lives in `~/.brainkeep`. No root needed. Run it again to upgrade; s
 <summary>Manual install</summary>
 
 ```sh
-v=0.1.2; t=brainkeep-$v-aarch64-macos    # Linux: t=brainkeep-$v-$(uname -m)-linux
+v=0.1.3; t=brainkeep-$v-aarch64-macos    # Linux: t=brainkeep-$v-$(uname -m)-linux
 base=https://github.com/aledepaoligampel/brainkeep/releases/download/v$v
 curl -fLO $base/$t.tar.gz && curl -fLO $base/SHA256SUMS
 grep " $t.tar.gz\$" SHA256SUMS | shasum -a 256 -c
@@ -98,9 +98,8 @@ Then connect your clients: [docs/clients.md](docs/clients.md).
 
 ## Claude Code plugin
 
-The `brainkeep` plugin reminds Claude Code to record work in Brainkeep: after
-it edits a PCDD change document (`pcdd/changes/*.md`) and after
-it publishes or opens an artifact (so the link is saved for the team).
+The `brainkeep` plugin reminds Claude Code to save the link in Brainkeep after it
+publishes or opens an artifact, so the team can find it.
 
 ```text
 /plugin marketplace add aledepaoligampel/brainkeep

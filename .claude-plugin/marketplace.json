@@ -8,7 +8,7 @@
     {
       "name": "brainkeep",
       "source": "./plugins/brainkeep",
-      "description": "Brainkeep reminders for PCDD change documents and shared artifacts."
+      "description": "Brainkeep reminders for shared artifacts."
     }
   ]
 }

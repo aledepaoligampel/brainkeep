@@ -36,7 +36,8 @@ OAuth or the bearer header, following each client's MCP documentation.
 
 On connect, the server sends a short memory protocol (MCP `instructions`): at the
 start of related work agents call `context` for the project, and they save decisions,
-constraints, discoveries, progress, ideas under evaluation and links to shared
-artifacts on their own, without narrating it. In Claude Code the core memory tools
+constraints, discoveries, preferences, ideas under evaluation and links to shared
+artifacts on their own, without narrating it. They do not copy what the project already
+records in its files, Git or a tracker: progress is saved only when nothing else keeps it. In Claude Code the core memory tools
 (`context`, `recall`, `remember`, `correct`) load upfront instead of behind tool
 search. You can always ask explicitly: “save this in Brainkeep”.

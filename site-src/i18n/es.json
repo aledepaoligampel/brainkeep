@@ -67,7 +67,7 @@
         "n": "1",
         "tool": "remember",
         "title": "Guardar",
-        "body": "Los agentes registran decisiones, hallazgos y avances por su cuenta, guiados por un protocolo breve que envía el servidor. Sin prompts largos.",
+        "body": "Los agentes registran decisiones, hallazgos y preferencias por su cuenta, guiados por un protocolo breve que envía el servidor. Sin prompts largos.",
         "code": "remember(\n  kind: \"decision\",\n  topic: \"payments-idempotency\",\n  content: \"Usar claves de idempotencia…\"\n)"
       },
       {

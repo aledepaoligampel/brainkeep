@@ -67,7 +67,7 @@
         "n": "1",
         "tool": "remember",
         "title": "Save",
-        "body": "Agents record decisions, discoveries and progress on their own, guided by a short protocol the server sends — no long prompts.",
+        "body": "Agents record decisions, discoveries and preferences on their own, guided by a short protocol the server sends — no long prompts.",
         "code": "remember(\n  kind: \"decision\",\n  topic: \"payments-idempotency\",\n  content: \"Use idempotency keys…\"\n)"
       },
       {
