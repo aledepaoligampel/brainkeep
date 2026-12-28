@@ -21,8 +21,8 @@ across sessions, tools and people.
   tokens by pattern) is rejected before it is stored, per-user request limits,
   consistent backups, schema migrations with snapshots.
 - **Web panel.** Search, filters, history, diffs and live updates, with Google
-  sign-in per user; edit memories (with conflict handling), archive and restore,
-  and purge for project owners.
+  sign-in per user; edit memories (with conflict handling), archive and restore
+  (one, or up to 200 at once), and purge for project owners.
 
 > Status: early. Linux/macOS (Unix sockets); Windows is not supported yet.
 

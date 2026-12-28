@@ -201,6 +201,68 @@ class Archive(base.PanelGoogle):
                                                                     'snapshot': snapshots[0]}))
 
 
+    def test_archives_many_at_once_or_none(self):
+        mine = [self.marked(f'varias-{n}')['id'] for n in range(3)]
+        diary = self.get(self.google_session('ana@example.test'), 'memories', project='diario')[1]['items'][0]['id']
+        ana = self.google_session('ana@example.test')
+        items = [{'project': 'notas', 'id': i} for i in mine] + [{'project': 'diario', 'id': diary}]
+        many = lambda who, chosen, archived=True, **kw: self.post(
+            who, 'archive_many', {'items': chosen, 'archived': archived}, **kw)
+        # One already archived is left as it was and is not reported as changed.
+        self.assertEqual(self.post(ana, 'archive', {**items[0], 'archived': True})[0], 200)
+        since = self.get(ana, 'memory', **items[0])[1]['archived_at']
+        # A missing memory in the middle: nothing changes.
+        self.assertEqual(many(ana, items[:2] + [{'project': 'notas', 'id': str(uuid.uuid4())}] + items[2:])[0], 404)
+        self.assertEqual(self.listed(ana, archived='1'), [mine[0]])
+        before = self.tool(ANA, 'context', {'project': 'notas', 'limit': 1})['snapshot']
+        status, body = many(ana, items + [items[1]])
+        self.assertEqual((status, body), (200, {'archived': True, 'changed': items[1:]}))
+        self.assertEqual(set(self.listed(ana, archived='1')), {*mine, diary})
+        self.assertGreater(self.tool(ANA, 'context', {'project': 'notas', 'limit': 1})['snapshot'], before)
+        self.assertEqual(self.get(ana, 'memory', **items[0])[1]['archived_at'], since)
+        # Undo: exactly what changed comes back.
+        status, body = many(ana, body['changed'], False)
+        self.assertEqual((status, len(body['changed'])), (200, 3))
+        self.assertEqual(self.listed(ana, archived='1'), [mine[0]])
+        # The panel selects up to 200: exactly that many are accepted.
+        status, body = many(ana, items * 50)
+        self.assertEqual((status, len(body['changed'])), (200, 3))
+        self.assertEqual(many(ana, body['changed'], False)[0], 200)
+        # Malformed requests and more than 200 are refused.
+        for wrong in ([], items * 51, [{'project': 'notas'}], [{**items[1], 'extra': 1}], 'x', [1]):
+            self.assertEqual(many(ana, wrong)[0], 400, str(wrong)[:60])
+        self.assertEqual(many(ana, items, 'yes')[0], 400)
+        self.assertEqual(self.listed(ana, archived='1'), [mine[0]])
+
+    def test_who_may_archive_many(self):
+        shared = self.marked()['id']
+        self.tool(ANA, 'share', {'project': 'notas', 'email': 'bob@example.test', 'role': 'read'})
+        bob = self.google_session('bob@example.test')
+        ana = self.google_session('ana@example.test')
+        chosen = {'items': [{'project': 'ana/notas', 'id': shared}], 'archived': True}
+        flags = lambda who, **q: {m['can_archive'] for m in self.get(who, 'memories', **q)[1]['items']}
+        self.assertEqual(flags(bob, project='ana/notas'), {False})
+        self.assertEqual(flags(ana), {True})
+        self.assertEqual(flags(self.read_key_session()), {False})
+        self.assertEqual(self.post(bob, 'archive_many', chosen)[0], 403)
+        hidden = {'items': [{'project': 'ana/diario', 'id': shared}], 'archived': True}
+        self.assertEqual(self.post(bob, 'archive_many', hidden)[0], 403)
+        mine = {'items': [{'project': 'notas', 'id': shared}], 'archived': True}
+        self.assertEqual(self.post(ana, 'archive_many', mine, csrf=None)[0], 403)
+        self.assertEqual(self.post(ana, 'archive_many', mine, origin='https://evil.example.test')[0], 403)
+        self.assertEqual(self.post(self.read_key_session(), 'archive_many', mine, csrf='f' * 64)[0], 403)
+        for name in ('archive_many', 'panel.archive_many'):
+            self.assertRegex(self.mcp_error(name, mine).lower(), 'unknown tool|tool unavailable')
+        self.assertEqual(self.listed(ana, archived='1'), [])
+        self.tool(ANA, 'share', {'project': 'notas', 'email': 'bob@example.test', 'role': 'write'})
+        self.assertEqual(flags(bob, project='ana/notas'), {True})
+        # One denied project refuses the rest of the request too.
+        both = {'items': chosen['items'] + hidden['items'], 'archived': True}
+        self.assertEqual(self.post(bob, 'archive_many', both)[0], 403)
+        self.assertEqual(self.listed(ana, archived='1'), [])
+        self.assertEqual(self.post(bob, 'archive_many', chosen)[0], 200)
+
+
 # Run only the archive tests here; the inherited ones run in panel_google_protocol.py.
 for _name in dir(base.PanelGoogle):
     if _name.startswith('test_'):

@@ -105,6 +105,8 @@
     if (word.trim().toLowerCase() !== t('purgeWord')) return;
     if (await act('purge', { confirm: word.trim().toLowerCase() })) {
       go(listHref('', { archived: '1' }));
+      // As in archive(): reload the list without waiting for the live event.
+      app.changed++;
     }
   }
 

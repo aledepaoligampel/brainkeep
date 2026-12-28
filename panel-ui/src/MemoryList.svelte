@@ -1,15 +1,18 @@
 <script>
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import AgentIcon from './lib/AgentIcon.svelte';
   import FilterMenu from './lib/FilterMenu.svelte';
   import DateFilter from './lib/DateFilter.svelte';
   import Share from './Share.svelte';
   import { KINDS } from './lib/i18n.js';
-  import { app, t, api, when, heading, go, listHref, memoryHref, owned, FILTERS } from './lib/state.svelte.js';
+  import { app, t, api, send, when, heading, go, listHref, memoryHref, owned, refreshShared, FILTERS } from './lib/state.svelte.js';
 
   const route = $derived(app.route);
   const project = $derived(route.project && route.scoped ? route.project : '');
   const filters = $derived(route.filters);
+  // Opening a memory changes the route but not this: the list and what is chosen stay.
+  const scope = $derived(JSON.stringify([project, filters]));
   const info = $derived((app.projects || []).find((p) => p.project === project));
 
   let items = $state([]);
@@ -41,12 +44,15 @@
         fresh = new Set(page.items.filter((m) => !known.has(m.id + ':' + m.revision)).map((m) => m.id));
       } else if (reset) fresh = new Set();
       items = reset ? page.items : [...items, ...page.items];
+      // Never keep chosen what the list no longer shows.
+      const shown = new Set(items.map(key));
+      for (const k of [...chosen.keys()]) if (!shown.has(k)) chosen.delete(k);
       total = page.total;
       more = page.more;
       snapshot = page.snapshot;
     } catch (error) {
       if (mine !== seq) return;
-      if (error.status === 409) { notice = true; load(true); return; }
+      if (error.status === 409) { notice = true; chosen.clear(); limited = false; load(true); return; }
       if (error.status !== 401) failed = true;
     } finally {
       if (mine === seq) busy = false;
@@ -54,8 +60,8 @@
   }
 
   $effect(() => {
-    project; JSON.stringify(filters);
-    untrack(() => { q = filters.q; notice = false; load(true); });
+    scope;
+    untrack(() => { q = filters.q; notice = false; chosen.clear(); unsure = false; limited = false; problem = ''; load(true); });
   });
   $effect(() => {
     project; filters.archived;
@@ -66,8 +72,108 @@
   });
   // Live updates: reload the open listing and mark what is new.
   $effect(() => {
-    if (app.changed) untrack(() => load(true, true));
+    if (app.changed) untrack(() => { if (selecting) stale = true; else load(true, true); });
   });
+
+  // Choosing several to archive (or restore, in the archived view). The list holds still
+  // meanwhile: live changes load on the way out.
+  const MAX_CHOSEN = 200;
+  const key = (m) => m.project + '/' + m.id;
+  const chosen = new SvelteMap();
+  let selecting = $state(false);
+  let working = $state(false);
+  let limited = $state(false);
+  let problem = $state('');
+  let done = $state(null); // {archived, changed} of the last request, to undo it
+  let stale = false;
+  // The last request got no answer and may have been done: only the same one can be sent
+  // again, so that undoing it covers everything it archived.
+  let unsure = $state(false);
+  let allButton = $state(null);
+  let selectButton = $state(null);
+  let doneBox = $state(null);
+
+  async function startSelecting() {
+    selecting = true;
+    unsure = false;
+    done = null;
+    problem = '';
+    await tick();
+    allButton?.focus();
+  }
+  async function stopSelecting() {
+    selecting = false;
+    limited = false;
+    problem = '';
+    unsure = false;
+    chosen.clear();
+    // Also supersedes a "select all" still loading.
+    if (stale || busy) { stale = false; load(true, true); }
+    await tick();
+    selectButton?.focus();
+  }
+  function toggle(m) {
+    if (!chosen.delete(key(m)) && chosen.size < MAX_CHOSEN) chosen.set(key(m), { project: m.project, id: m.id });
+    limited = false;
+  }
+  // Everything that matches the search and filters, loading the pages not shown yet.
+  async function chooseAll() {
+    const mine = ++seq;
+    busy = true;
+    failed = false;
+    problem = '';
+    try {
+      let found = [];
+      let page;
+      do {
+        page = await api('memories', { ...filters, project, limit: 50, offset: found.length || undefined, snapshot: page?.snapshot });
+        if (mine !== seq) return;
+        found = [...found, ...page.items];
+      } while (page.more && found.filter((m) => m.can_archive).length < MAX_CHOSEN);
+      const able = found.filter((m) => m.can_archive);
+      items = found;
+      ({ total, more, snapshot } = page);
+      chosen.clear();
+      for (const m of able.slice(0, MAX_CHOSEN)) chosen.set(key(m), { project: m.project, id: m.id });
+      limited = able.length > MAX_CHOSEN || (page.more && able.length === MAX_CHOSEN);
+    } catch (error) {
+      if (mine !== seq) return;
+      if (error.status === 409) { notice = true; chosen.clear(); limited = false; load(true); return; }
+      if (error.status !== 401) failed = true;
+    } finally {
+      if (mine === seq) busy = false;
+    }
+  }
+  async function archiveMany(list, archived, undoing = false) {
+    if (working || !list.length) return;
+    working = true;
+    problem = '';
+    const result = await send('archive_many', { items: list, archived });
+    working = false;
+    if (result.ok) {
+      // A retry finds already done what the unanswered attempt did: count it as changed.
+      done = { archived, changed: unsure ? list : result.body.changed, undone: undoing };
+      selecting = false;
+    } else if (result.status === 403 || result.status === 404) {
+      problem = t(archived ? 'archiveManyRefused' : 'restoreManyRefused');
+    } else {
+      problem = t('manyFailed');
+      // A filter change meanwhile emptied the selection: nothing left to send again.
+      unsure = undoing || chosen.size > 0;
+      stale = true;
+      return;
+    }
+    // Done, or refused because something changed: start over from the current list.
+    chosen.clear();
+    unsure = false;
+    limited = false;
+    stale = false;
+    refreshShared(false);
+    if (selecting) load(true);
+    else app.changed++;
+    await tick();
+    doneBox?.focus();
+  }
 
   const target = (next) => (route.id ? memoryHref(route.project, route.id, next) : listHref(project, next));
   function setFilter(name, value) { go(target({ ...filters, [name]: value })); }
@@ -83,12 +189,29 @@
   let showFilters = $state(false);
 </script>
 
+{#snippet summary(m)}
+  <span class="line">
+    <span class="kind {m.kind}">{t('kinds')[m.kind] || m.kind}</span>
+    {#if m.topic}<span class="mono topic">{m.topic}</span>{/if}
+    <span class="when">{when(m.saved_at)}</span>
+  </span>
+  <span class="name" id="name-{m.id}">{heading(m)}{#if fresh.has(m.id)}<span class="new">{t('newBadge')}</span>{/if}</span>
+  <span class="meta">
+    <AgentIcon agent={m.agent} />
+    {#if !project}<span class="mono">{m.project}</span> ·{/if}
+    <span>rev {m.revision}</span> · <span class="state {m.state}">{t('states')[m.state] || m.state}</span>
+  </span>
+{/snippet}
+
 <section class="list" aria-labelledby="list-title">
   <header class="head">
     <div class="title">
       <h1 id="list-title" class="serif">{project ? project.split('/').slice(-1)[0] : filters.archived ? t('archived') : t('memories')}</h1>
       <span class="muted" title={info ? t('lastSave') + ' ' + when(info.last_saved_at) : undefined}>{t(total === 1 ? 'count1' : 'count', total)}{#if project.includes('/')} · <span class="mono">{project.split('/')[0]}</span>{/if}</span>
     </div>
+    {#if !selecting && items.some((m) => m.can_archive)}
+      <button type="button" class="btn" bind:this={selectButton} disabled={working} onclick={startSelecting}>{t('select')}</button>
+    {/if}
     {#if project && owned(project) && app.session?.user && !filters.archived}<Share {project} />{/if}
   </header>
 
@@ -127,6 +250,26 @@
     {#if active}<button type="button" class="clear" onclick={clearAll}>{t('clear')}</button>{/if}
   </div>
 
+  {#if selecting}
+    <div class="bar" role="group" aria-label={t('select')}>
+      <span class="chosen" role="status">{t(chosen.size === 1 ? 'chosen1' : 'chosen', chosen.size)}</span>
+      <button type="button" class="btn" bind:this={allButton} disabled={busy || working || unsure} onclick={chooseAll}>{t('selectAll')}</button>
+      <button type="button" class="btn primary" disabled={busy || working || !chosen.size} onclick={() => archiveMany([...chosen.values()], !filters.archived)}>
+        {t(filters.archived ? 'restore' : 'archive')}</button>
+      <button type="button" class="btn" disabled={working} onclick={stopSelecting}>{t('cancel')}</button>
+      {#if limited}<p class="limit" role="status">{t('limited', MAX_CHOSEN)}</p>{/if}
+    </div>
+  {/if}
+  {#if done}
+    <div class="done" role="status" tabindex="-1" bind:this={doneBox}>
+      <span>{t((done.archived ? 'archivedMany' : 'restoredMany') + (done.changed.length === 1 ? '1' : ''), done.changed.length)}</span>
+      {#if done.changed.length && !done.undone}
+        <button type="button" class="undo" disabled={working} onclick={() => archiveMany(done.changed, !done.archived, true)}>{t('undo')}</button>
+      {/if}
+      <button type="button" class="undo close" onclick={() => (done = null)}>{t('close')}</button>
+    </div>
+  {/if}
+  {#if problem}<div class="error" role="alert">{problem}</div>{/if}
   {#if notice}<div class="error" role="status">{t('changed')}</div>{/if}
   {#if failed}<div class="error" role="alert">{t('error')}</div>{/if}
 
@@ -134,26 +277,25 @@
     {#each items as m (m.project + '/' + m.id)}
       {@const selected = route.id === m.id && route.project === m.project}
       <li>
-        <a class="row" class:selected href={memoryHref(m.project, m.id, filters, Boolean(project))} aria-current={selected ? 'true' : undefined}>
-          <span class="line">
-            <span class="kind {m.kind}">{t('kinds')[m.kind] || m.kind}</span>
-            {#if m.topic}<span class="mono topic">{m.topic}</span>{/if}
-            <span class="when">{when(m.saved_at)}</span>
-          </span>
-          <span class="name">{heading(m)}{#if fresh.has(m.id)}<span class="new">{t('newBadge')}</span>{/if}</span>
-          <span class="meta">
-            <AgentIcon agent={m.agent} />
-            {#if !project}<span class="mono">{m.project}</span> ·{/if}
-            <span>rev {m.revision}</span> · <span class="state {m.state}">{t('states')[m.state] || m.state}</span>
-          </span>
-        </a>
+        {#if selecting && m.can_archive}
+          {@const checked = chosen.has(key(m))}
+          <label class="row pickable" class:checked>
+            <input type="checkbox" {checked} disabled={busy || working || unsure || (!checked && chosen.size >= MAX_CHOSEN)} onchange={() => toggle(m)}
+              aria-labelledby="name-{m.id}">
+            <span class="text">{@render summary(m)}</span>
+          </label>
+        {:else}
+          <a class="row" class:selected href={memoryHref(m.project, m.id, filters, Boolean(project))} aria-current={selected ? 'true' : undefined}>
+            {@render summary(m)}
+          </a>
+        {/if}
       </li>
     {/each}
   </ul>
   {#if !busy && !failed && !items.length}<div class="empty">{t('none')}</div>{/if}
   <div class="foot">
     {#if total}<span class="muted">{t('range', 1, items.length, total)}</span>{/if}
-    {#if more}<button type="button" class="btn" disabled={busy} onclick={() => load(false)}>{t('more')}</button>{/if}
+    {#if more}<button type="button" class="btn" disabled={busy || working || (selecting && unsure)} onclick={() => load(false)}>{t('more')}</button>{/if}
   </div>
 </section>
 
@@ -197,6 +339,21 @@
     color: var(--ink); text-decoration: none; }
   .row:hover { background: var(--surface); color: var(--ink); }
   .row.selected { background: var(--surface); border-color: var(--accent-line); box-shadow: 0 1px 2px rgba(29, 21, 25, .04), 0 6px 16px -8px rgba(120, 40, 70, .18); }
+  .pickable { flex-direction: row; align-items: flex-start; gap: 12px; cursor: pointer; }
+  .pickable .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+  .pickable input { flex: 0 0 auto; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); cursor: pointer; }
+  .pickable.checked { background: var(--accent-soft); border-color: var(--accent-line); }
+  .bar { position: sticky; top: 8px; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 10px 10px 16px; border-radius: 14px;
+    background: var(--surface); border: 1px solid var(--accent-line); box-shadow: var(--shadow); }
+  .chosen { flex: 1 1 auto; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .bar .btn { padding: 0 11px; }
+  /* Narrow columns: the count on its own line, the buttons together below. */
+  @media (max-width: 1439px) { .chosen { flex-basis: 100%; } }
+  .limit { flex: 1 0 100%; margin: 0; font-size: 13px; color: var(--muted); }
+  .done { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 8px 8px 8px 16px; border-radius: 12px; background: var(--live-soft); color: var(--live); }
+  .done > span { flex: 1 1 auto; font-weight: 500; }
+  .undo { height: 32px; padding: 0 10px; border: 0; border-radius: 8px; background: none; color: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
+  .undo.close { font-weight: 500; text-decoration: none; }
   .line { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .topic { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .when { margin-left: auto; font-size: 12px; color: var(--muted); white-space: nowrap; }

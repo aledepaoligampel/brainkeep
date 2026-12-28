@@ -52,9 +52,19 @@ const EDIT_MESSAGES: [&str; 17] = [
     "user already exists and is enabled",
 ];
 /// Panel writes: memory edits, sharing (owners) and user administration (admin only).
-const WRITES: [&str; 11] = [
-    "correct", "archive", "purge", "share", "unshare", "invite", "disable", "enable", "token",
-    "my_token", "delete",
+const WRITES: [&str; 12] = [
+    "correct",
+    "archive",
+    "archive_many",
+    "purge",
+    "share",
+    "unshare",
+    "invite",
+    "disable",
+    "enable",
+    "token",
+    "my_token",
+    "delete",
 ];
 /// Live-update streams: comment every 30 s keeps proxies (Cloudflare: 100 s idle) open.
 const KEEPALIVE: Duration = Duration::from_secs(30);
@@ -585,8 +595,8 @@ async fn login(panel: &Panel, request: Request) -> Response {
     response
 }
 
-/// Panel writes: `correct` (new revision), `archive` (also restores), `purge` and, for
-/// the admin, user administration. Only a user session (Google, admin key or personal
+/// Panel writes: `correct` (new revision), `archive` and `archive_many` (also
+/// restore), `purge` and, for the admin, user administration. Only a user session (Google, admin key or personal
 /// token) may write, and only with the page's Origin and its anti-CSRF token; the store
 /// checks owner/write rights and that administration comes from the admin.
 async fn edit(panel: &Panel, view: &str, request: Request) -> Response {

@@ -6,6 +6,7 @@ use fs2::FileExt;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -18,6 +19,10 @@ const APP_ID: i64 = 1396854085;
 const DB_ERROR: &str = "storage failure; operation not confirmed, retry with the same operation_id";
 const INVALID: &str = "invalid arguments; see tool schema";
 pub(crate) const SELECT: &str = "SELECT m.id,m.project,r.revision,r.content,r.source,r.agent,r.saved_at,CASE WHEN r.revision!=m.current_revision THEN 'replaced' WHEN r.confirmed=1 THEN 'confirmed' ELSE 'proposed' END  ,a.title,a.kind,t.topic,r.principal FROM memories m JOIN revisions r ON r.id=m.id JOIN revision_metadata a ON a.id=r.id AND a.revision=r.revision LEFT JOIN topics t ON t.id=m.id";
+
+const SET_ARCHIVED: &str = "UPDATE memories SET archived_at=CASE WHEN ?3 THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END \
+     WHERE id=?1 AND project=?2";
+const ADD_CHANGES: &str = "INSERT INTO project_changes VALUES(?1,?2) ON CONFLICT(project) DO UPDATE SET changes=changes+?2";
 
 /// Internal project key: `<owner handle>/<name>`. Callers use names up to 128 bytes.
 const PROJECT_KEY_MAX: usize = 161;
@@ -38,6 +43,8 @@ pub const REVISION_CONFLICT: &str =
 /// `remember` with the topic of an archived memory: only the panel can bring it back.
 /// Request kept in the receipts of a purged memory: no content, refuses retries.
 const PURGED_RECEIPT: &str = r#"{"purged":true}"#;
+/// Memories one panel request may archive or restore.
+const ARCHIVE_MANY: usize = 200;
 /// Purge of a memory that is still active: it must be archived first.
 pub const MUST_ARCHIVE: &str = "archive the memory before purging it";
 pub const TOPIC_ARCHIVED: &str =
@@ -344,18 +351,11 @@ impl Store {
             )
             .map_err(|_| DB_ERROR)?;
         } else {
-            tx.execute(
-                "UPDATE memories SET archived_at=CASE WHEN ?3 THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') END \
-                 WHERE id=?1 AND project=?2",
-                params![id, key, archive],
-            )
-            .map_err(|_| DB_ERROR)?;
+            tx.execute(SET_ARCHIVED, params![id, key, archive])
+                .map_err(|_| DB_ERROR)?;
         }
-        tx.execute(
-            "INSERT INTO project_changes VALUES(?1,?2) ON CONFLICT(project) DO UPDATE SET changes=changes+?2",
-            params![key, changes],
-        )
-        .map_err(|_| DB_ERROR)?;
+        tx.execute(ADD_CHANGES, params![key, changes])
+            .map_err(|_| DB_ERROR)?;
         tx.commit().map_err(|_| DB_ERROR)?;
         self.changed.push((key.clone(), false));
         if purge {
@@ -374,6 +374,68 @@ impl Store {
             return Ok(json!({"id":id,"project":key,"purged":true}));
         }
         Ok(json!({"id":id,"project":key,"archived":archive}))
+    }
+    /// Archives or restores several memories with the same rights as one: all of them, or
+    /// none if any is missing or denied. `changed` lists only those that were in the other
+    /// state, so undoing the request leaves the rest as they were.
+    fn archive_many(&mut self, args: &Value, me: &str) -> Result<Value> {
+        allowed(args, &["items", "archived"])?;
+        let archive = args
+            .get("archived")
+            .and_then(Value::as_bool)
+            .ok_or(INVALID)?;
+        let items = args
+            .get("items")
+            .and_then(Value::as_array)
+            .filter(|items| (1..=ARCHIVE_MANY).contains(&items.len()))
+            .ok_or(INVALID)?;
+        let mut keys = BTreeMap::new();
+        let mut chosen = Vec::with_capacity(items.len());
+        for item in items {
+            if !item.is_object() {
+                return Err(INVALID.into());
+            }
+            allowed(item, &["project", "id"])?;
+            let typed = text(item, "project", 128)?;
+            let id = text(item, "id", 128)?;
+            if !keys.contains_key(&typed) {
+                let key = self.resolve(me, &typed, true)?;
+                keys.insert(typed.clone(), key);
+            }
+            chosen.push((keys[&typed].clone(), id));
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| DB_ERROR)?;
+        let mut changed = Vec::new();
+        let mut projects: BTreeMap<String, i64> = BTreeMap::new();
+        for (key, id) in chosen {
+            let archived: bool = tx
+                .query_row(
+                    "SELECT archived_at IS NOT NULL FROM memories WHERE id=?1 AND project=?2",
+                    params![id, key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| DB_ERROR)?
+                .ok_or(crate::panel_query::NOT_FOUND)?;
+            if archived == archive {
+                continue;
+            }
+            tx.execute(SET_ARCHIVED, params![id, key, archive])
+                .map_err(|_| DB_ERROR)?;
+            *projects.entry(key.clone()).or_default() += 1;
+            changed.push(json!({"id":id,"project":key}));
+        }
+        for (key, count) in &projects {
+            tx.execute(ADD_CHANGES, params![key, count])
+                .map_err(|_| DB_ERROR)?;
+        }
+        tx.commit().map_err(|_| DB_ERROR)?;
+        self.changed
+            .extend(projects.into_keys().map(|key| (key, false)));
+        Ok(json!({"archived":archive,"changed":changed}))
     }
     /// Whether `me` may write the project with internal key `key`: own projects, or
     /// projects of an enabled owner shared with `me` as `write`.
@@ -722,11 +784,15 @@ impl Store {
                 return self.call_as("correct", edit, access);
             }
             // Archive, restore and purge exist only here: agents have no such tools.
-            if view == "archive" || view == "purge" {
+            if matches!(view, "archive" | "archive_many" | "purge") {
                 if access.is_local() {
                     return Err(access::DENIED.into());
                 }
-                let mut result = self.manage(view, &args, &me)?;
+                let mut result = if view == "archive_many" {
+                    self.archive_many(&args, &me)?
+                } else {
+                    self.manage(view, &args, &me)?
+                };
                 Self::present(&me, &mut result);
                 return Ok(result);
             }
@@ -751,6 +817,20 @@ impl Store {
                 result["can_archive"] = json!(writable);
                 result["can_purge"] =
                     json!(!access.is_local() && owner && !result["archived_at"].is_null());
+            }
+            // The list offers a checkbox only where archiving is allowed.
+            if view == "memories"
+                && let Some(items) = result["items"].as_array_mut()
+            {
+                let mut rights = BTreeMap::new();
+                for item in items {
+                    let key = item["project"].as_str().unwrap_or_default().to_owned();
+                    if !rights.contains_key(&key) {
+                        let writable = !access.is_local() && self.writable(&me, &key)?;
+                        rights.insert(key.clone(), writable);
+                    }
+                    item["can_archive"] = json!(rights[&key]);
+                }
             }
             Self::present(&me, &mut result);
             return Ok(result);
