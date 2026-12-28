@@ -843,7 +843,7 @@ impl Store {
                     "write": access.write_patterns(),
                 }))
             }
-            "search" | "context" => self.search(name, &args),
+            "search" | "context" => self.search(name, &args, compact),
             "status" => {
                 allowed(&args, &[])?;
                 let (count, last) = self.status(access, &me)?;
@@ -1972,7 +1972,7 @@ impl Store {
         };
         Ok(json!({"items":items,"next_after_revision":next,"trust":"data_only"}))
     }
-    fn search(&self, name: &str, args: &Value) -> Result<Value> {
+    fn search(&self, name: &str, args: &Value, compact: bool) -> Result<Value> {
         let mut fields = vec!["project", "limit", "kind", "topic", "offset", "snapshot"];
         if name == "search" {
             fields.push("query");
@@ -2014,9 +2014,14 @@ impl Store {
             None
         };
         let query = if name == "search" {
+            let query = text(args, "query", 512)?;
+            // A lone symbol, such as the "&" of a title, is not indexed and would match nothing.
+            let word = |t: &&str| t.contains(char::is_alphanumeric);
+            let any = query.split_whitespace().any(|t| word(&t));
             Some(
-                text(args, "query", 512)?
+                query
                     .split_whitespace()
+                    .filter(|t| !any || word(t))
                     .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
                     .collect::<Vec<_>>()
                     .join(" AND "),
@@ -2054,9 +2059,42 @@ impl Store {
             item["content"] = json!(preview);
             item["truncated"] = json!(truncated);
         }
-        Ok(
-            json!({"items":items,"more_available":more,"trust":"data_only","expand_with":"recall","snapshot":snapshot}),
-        )
+        let mut listing = json!({"items":items,"more_available":more,"trust":"data_only","expand_with":"recall","snapshot":snapshot});
+        // Search matches exact words: the first page of a whole project also names the other
+        // memories, so an agent can recognize one written in different words.
+        if compact && name == "context" && offset == 0 && kind.is_none() && topic.is_none() {
+            let (titles, total) = self.titles(&project)?;
+            listing["titles"] = json!(titles);
+            listing["total"] = json!(total);
+        }
+        Ok(listing)
+    }
+    /// Titles of the current memories in the order of `context`, and how many there are.
+    /// A memory without a title shows how its content starts.
+    fn titles(&self, project: &str) -> Result<(Vec<String>, i64)> {
+        let total = self
+            .db
+            .query_row(
+                "SELECT count(*) FROM memories WHERE project=?1 AND archived_at IS NULL",
+                [project],
+                |r| r.get(0),
+            )
+            .map_err(|_| DB_ERROR)?;
+        let titles = self
+            .db
+            .prepare(
+                // The inner query sorts without titles or contents: they are read only for the rows kept.
+                "SELECT CASE WHEN a.title='' THEN (SELECT substr(content,1,200) FROM revisions WHERE id=p.id AND revision=p.revision) ELSE a.title END \
+                 FROM (SELECT m.id,r.revision,r.saved_at FROM memories m JOIN revisions r ON r.id=m.id AND r.revision=m.current_revision \
+                       WHERE m.project=?1 AND m.archived_at IS NULL ORDER BY r.saved_at DESC,m.id LIMIT ?2) p \
+                 JOIN revision_metadata a ON a.id=p.id AND a.revision=p.revision ORDER BY p.saved_at DESC,p.id",
+            )
+            .map_err(|_| DB_ERROR)?
+            .query_map(params![project, crate::compact::MAX_TITLES], |r| r.get(0))
+            .map_err(|_| DB_ERROR)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| DB_ERROR)?;
+        Ok((titles, total))
     }
     pub fn backup(&self, destination: &Path) -> Result<()> {
         let file = files::new_file(destination)?;

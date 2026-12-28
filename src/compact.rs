@@ -15,6 +15,52 @@ fn shortened(value: &str, budget: usize) -> String {
     }
     out
 }
+/// Bytes for the titles that follow the previews of a first `context` page.
+const TITLES_BUDGET: usize = 8192;
+/// No more titles than this can fit: each takes at least a character, two quotes and a comma.
+pub(crate) const MAX_TITLES: i64 = (TITLES_BUDGET / 4) as i64;
+
+/// A title that fits in 100 bytes. A longer one ends at a whole word, because search matches
+/// whole words, and carries an ellipsis.
+fn brief_title(title: &str) -> String {
+    if json!(title).to_string().len() <= 100 {
+        return title.to_owned();
+    }
+    let cut = shortened(title, 100 - '…'.len_utf8());
+    let whole = if title[cut.len()..].starts_with(char::is_whitespace) {
+        cut.as_str()
+    } else {
+        // A very long word, such as a link, is cut instead of losing most of the title.
+        cut.rfind(char::is_whitespace)
+            .filter(|end| *end >= cut.len() / 2)
+            .map_or(cut.as_str(), |end| &cut[..end])
+    };
+    format!("{}…", whole.trim_end())
+}
+/// Names the memories that the previews left out; `titles_omitted` counts those that do not fit.
+fn add_titles(output: &mut Value, listing: &Value, shown: usize) {
+    let Some(all) = listing["titles"].as_array() else {
+        return;
+    };
+    // The keys and the count take part of the budget too.
+    let (mut titles, mut used) = (Vec::new(), 64);
+    for title in all.iter().skip(shown).filter_map(Value::as_str) {
+        let brief = json!(brief_title(title));
+        used += brief.to_string().len() + 1;
+        if used > TITLES_BUDGET {
+            break;
+        }
+        titles.push(brief);
+    }
+    let total = listing["total"].as_u64().unwrap_or(0) as usize;
+    let omitted = total.saturating_sub(shown + titles.len());
+    if !titles.is_empty() {
+        output["other_titles"] = json!(titles);
+    }
+    if omitted > 0 {
+        output["titles_omitted"] = json!(omitted);
+    }
+}
 fn preview(mut item: Value) -> Value {
     let mut fields = Vec::new();
     for (key, budget) in [
@@ -91,6 +137,7 @@ pub fn render(name: &str, value: Value, args: &Value) -> Result<Value, String> {
             if count == input.len() && !more {
                 output[next_key] = Value::Null;
             }
+            add_titles(&mut output, &value, count);
             // Store rejects continuations when a write changed the snapshot generation.
             Ok(output)
         }
